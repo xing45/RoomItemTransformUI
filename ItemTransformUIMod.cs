@@ -17,7 +17,7 @@ using UnityEngine.EventSystems;
 using UnityEngine.InputSystem;
 using UnityEngine.UI;
 
-[assembly: MelonInfo(typeof(RoomItemTransformUI.ItemTransformUIMod), "RoomItemTransformUI", "1.6.10-d1", "XingMang")]
+[assembly: MelonInfo(typeof(RoomItemTransformUI.ItemTransformUIMod), "RoomItemTransformUI", "1.6.12", "XingMang")]
 [assembly: MelonGame("gogh Japan", "gogh")]
 
 namespace RoomItemTransformUI;
@@ -135,6 +135,8 @@ public class ItemTransformUIMod : MelonMod
 	private int _frames;
 
 	private int _diag = 400;
+	private int _dbgBudget;
+	private string _lastReadSrc = "-";
 
 	private static ItemTransformUIMod _self;
 
@@ -311,6 +313,10 @@ public class ItemTransformUIMod : MelonMod
 
 	private Vector3 _copiedPos;
 
+	private bool _hasCopiedWorld;
+
+	private Vector3 _copiedWorldPos;
+
 	private object _nameGetter;
 
 	private Type _nameGetterType;
@@ -365,20 +371,6 @@ public class ItemTransformUIMod : MelonMod
 	private MelonPreferences_Entry<float> _prefScaleMin;
 
 	private MelonPreferences_Entry<float> _prefScaleMax;
-
-	private MelonPreferences_Entry<float> _prefRotateSpeedMax;
-
-	private InputField _rotateSpeedInput;
-
-	private object _rotateSpeedView;
-
-	private Slider _rotateSpeedSlider;
-
-	private bool _rotateSpeedPatched;
-
-	private float _rotateSpeedNextTry;
-
-	private bool _rotateLogOnce;
 
 	private readonly float[] _modeW = new float[2] { 420f, 420f };
 
@@ -584,13 +576,12 @@ public class ItemTransformUIMod : MelonMod
 			_prefZoneH = _prefs.CreateEntry("ZoneH", 396f, "Zone panel height", "Height of the 放置区 page panel.");
 			_prefScaleMin = _prefs.CreateEntry("ScaleMin", 0.1f, "大小下限", "面板允许的最小缩放（官方 0.5；低于官方值只在本 mod 生效，存档仍写 Scale）。");
 			_prefScaleMax = _prefs.CreateEntry("ScaleMax", 10f, "大小上限", "面板允许的最大缩放（官方 2；调大可以超过官方限制，超过后是否被游戏重载钳制需实测）。");
-			_prefRotateSpeedMax = _prefs.CreateEntry("RotateSpeedMax", 2f, "旋转君速度上限", "把游戏原生「旋转君」速度滑杆的最大值改到该值（官方约 0.2）。");
 		}
 		catch (Exception e)
 		{
 			MelonLogger.Warning("[ItemTransformUI] prefs init failed: " + e.Message);
 		}
-		LogMsg("[ItemTransformUI] v1.6.10-d1 (XingMang) ready - F5 panel, H hide, Ctrl+G gizmo, X/Y/Z lock, M mode");
+		LogMsg("[ItemTransformUI] v1.6.12 (XingMang) ready - F5 panel, H hide, Ctrl+G gizmo, X/Y/Z lock, M mode");
 	}
 
 	public override void OnUpdate()
@@ -632,8 +623,6 @@ public class ItemTransformUIMod : MelonMod
 					HideSelectionRing();
 				}
 			}
-			EnsureRotateSpeedPatch();
-			UpdateRotateInput();
 			if (!_enabled)
 			{
 				return;
@@ -679,8 +668,6 @@ public class ItemTransformUIMod : MelonMod
 			}
 			TryHookSelectionBlock();
 			TryHookCameraInput();
-			EnsureRotateSpeedPatch();
-			UpdateRotateInput();
 			if (_panel != null && _panel.activeSelf)
 			{
 				UpdateModeVisuals();
@@ -2087,10 +2074,6 @@ public class ItemTransformUIMod : MelonMod
 		if (_scaleInput != null && _scaleInput.isFocused)
 		{
 			return _scaleInput;
-		}
-		if (_rotateSpeedInput != null && _rotateSpeedInput.isFocused)
-		{
-			return _rotateSpeedInput;
 		}
 		if (_stepInput != null && _stepInput.isFocused)
 		{
@@ -3548,6 +3531,7 @@ public class ItemTransformUIMod : MelonMod
 			_initialScale = sc;
 		}
 		LogDiagnostics(handler, pos, rot);
+		DbgState("select name=" + ItemName(handler) + " used=" + Fmt3(pos) + " rot=" + rot.ToString("0.###", CultureInfo.InvariantCulture) + " readSrc=" + _lastReadSrc + " same=" + (same ? 1 : 0));
 		EnsureUI();
 		_panel.SetActive(value: true);
 		RefreshPutTypeRow();
@@ -3763,10 +3747,122 @@ public class ItemTransformUIMod : MelonMod
 		return null;
 	}
 
+	private void Dbg(string msg)
+	{
+		try
+		{
+			if (_dbgBudget-- > 0)
+			{
+				MelonLogger.Msg("[ItemTransformUI][dbg] " + msg);
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	private static string Fmt3(Vector3 v)
+	{
+		return v.x.ToString("0.####", CultureInfo.InvariantCulture) + "," + v.y.ToString("0.####", CultureInfo.InvariantCulture) + "," + v.z.ToString("0.####", CultureInfo.InvariantCulture);
+	}
+
+	private void DbgState(string tag)
+	{
+		if (_dbgBudget <= 0)
+		{
+			return;
+		}
+		try
+		{
+			StringBuilder sb = new StringBuilder();
+			sb.Append(tag);
+			if (_target == null)
+			{
+				sb.Append(" no-target");
+				Dbg(sb.ToString());
+				return;
+			}
+			Transform tr = _target.transform;
+			sb.Append(" local=").Append(Fmt3(tr.localPosition));
+			sb.Append(" world=").Append(Fmt3(tr.position));
+			sb.Append(" rotY=").Append(tr.localEulerAngles.y.ToString("0.###", CultureInfo.InvariantCulture));
+			sb.Append(" scl=").Append(tr.localScale.x.ToString("0.###", CultureInfo.InvariantCulture));
+			Transform par = tr.parent;
+			sb.Append(" parent=").Append((par != null) ? (par.name + "@" + Fmt3(par.localPosition)) : "-");
+			if (par != null)
+			{
+				sb.Append(" parentWorld=").Append(Fmt3(par.position));
+			}
+			try
+			{
+				MethodInfo gm = _target.GetType().GetMethod("GetPosition", Type.EmptyTypes);
+				if (gm != null)
+				{
+					object gp = gm.Invoke(_target, null);
+					if (gp is Vector3)
+					{
+						sb.Append(" GetPos=").Append(Fmt3((Vector3)gp));
+					}
+				}
+			}
+			catch
+			{
+			}
+			if (_targetData == null)
+			{
+				sb.Append(" data=null");
+			}
+			else
+			{
+				Type dt = _targetData.GetType();
+				object v = null;
+				try
+				{
+					PropertyInfo pp = dt.GetProperty("PlacedPosition");
+					if (pp != null)
+					{
+						v = pp.GetValue(_targetData);
+					}
+				}
+				catch (Exception e)
+				{
+					sb.Append(" propEx=").Append(e.GetType().Name);
+				}
+				sb.Append(" data=").Append((v == null) ? "null" : v.GetType().Name).Append("[").Append(Fmt(v)).Append("]");
+				if (v != null && !(v is Vector3))
+				{
+					sb.Append(" has=").Append(Fmt(Prop(v, "HasValue"))).Append(" val=").Append(Fmt(Prop(v, "Value")));
+				}
+				Vector3 raw;
+				bool rok = TryReadPlacementPosRaw(out raw);
+				sb.Append(" raw=").Append(rok ? Fmt3(raw) : "false");
+				try
+				{
+					Il2CppObjectBase ob = _targetData as Il2CppObjectBase;
+					if (ob != null && ob.Pointer != IntPtr.Zero)
+					{
+						byte[] hb = new byte[20];
+						Marshal.Copy(ob.Pointer + 0x28, hb, 0, 20);
+						sb.Append(" hex28=").Append(BitConverter.ToString(hb).Replace("-", ""));
+					}
+				}
+				catch
+				{
+				}
+			}
+			Dbg(sb.ToString());
+		}
+		catch (Exception e)
+		{
+			Dbg(tag + " dbgstate-ex " + e.GetType().Name + ": " + e.Message);
+		}
+	}
+
 	private bool ReadData(out Vector3 pos, out float rot)
 	{
 		pos = Vector3.zero;
 		rot = 0f;
+		_lastReadSrc = "none";
 		if (_target == null || _targetData == null)
 		{
 			return false;
@@ -3780,39 +3876,44 @@ public class ItemTransformUIMod : MelonMod
 			{
 				return false;
 			}
-			// d1: 游戏 PlacedPosition 类型是 Il2CppSystem.Nullable<Vector3>（Il2CppObjectBase 包装类），
-			// 旧代码 (Vector3)v 必抛 InvalidCastException -> ReadData 永远 false 只能回退 transform。
-			// 用三层读取：Vector3 / Nullable 包装(HasValue+Value) / 原生指针布局；都失败才回退 transform。
+			// d2 (2026-12-21): 以原生布局为准。12-21 dump 复查：
+			// UserRoomItemPlacementData.PlacedPosition 仍在 0x28（hasValue@0x28，x@0x2C，y@0x30，z@0x34），
+			// 新增的 BrightnessPercent 在 0x60，不影响偏移。
+			// d1 的 Nullable<Vector3> 包装读取在本版把坐标读成 0，导致面板 X/Y/Z=0、
+			// 复制/粘贴/滑块/重置全部把物品拉到原点；改为优先 raw，包装读取只作兜底。
 			pos = _target.transform.localPosition;
-			try
+			_lastReadSrc = "transform";
+			Vector3 vv;
+			if (TryReadPlacementPosRaw(out vv))
 			{
-				object v = pp.GetValue(_targetData);
-				Vector3 vv;
-				if (v is Vector3)
-				{
-					pos = (Vector3)v;
-				}
-				else if (v != null)
-				{
-					object hv = Prop(v, "HasValue");
-					bool has = hv == null || Convert.ToBoolean(hv);
-					object inner = has ? Prop(v, "Value") : null;
-					if (inner is Vector3)
-					{
-						pos = (Vector3)inner;
-					}
-					else if (has && TryReadPlacementPosRaw(out vv))
-					{
-						pos = vv;
-					}
-				}
-				else if (TryReadPlacementPosRaw(out vv))
-				{
-					pos = vv;
-				}
+				pos = vv;
+				_lastReadSrc = "raw";
 			}
-			catch
+			else
 			{
+				try
+				{
+					object v = pp.GetValue(_targetData);
+					if (v is Vector3)
+					{
+						pos = (Vector3)v;
+						_lastReadSrc = "prop";
+					}
+					else if (v != null)
+					{
+						object hv = Prop(v, "HasValue");
+						bool has = hv != null && Convert.ToBoolean(hv);
+						object inner = has ? Prop(v, "Value") : null;
+						if (inner is Vector3)
+						{
+							pos = (Vector3)inner;
+							_lastReadSrc = "nullable";
+						}
+					}
+				}
+				catch
+				{
+				}
 			}
 			rot = (float)pr.GetValue(_targetData);
 			return true;
@@ -3850,6 +3951,7 @@ public class ItemTransformUIMod : MelonMod
 			}
 			WriteBack(pos, rot);
 			SliderSync(axis, Current(axis, pos, rot), zone: false);
+			DbgState("after-apply axis=" + axis + " val=" + v.ToString("0.###", CultureInfo.InvariantCulture));
 		}
 	}
 
@@ -4256,311 +4358,6 @@ public class ItemTransformUIMod : MelonMod
 		return false;
 	}
 
-	// ---- native "旋转君" speed slider: raise max + add numeric field ----
-
-	private void EnsureRotateSpeedPatch()
-	{
-		if (_rotateSpeedPatched)
-		{
-			return;
-		}
-		float now = Time.realtimeSinceStartup;
-		if (now < _rotateSpeedNextTry)
-		{
-			return;
-		}
-		_rotateSpeedNextTry = now + 2f;
-		try
-		{
-			Type t = FindType("RoomItemAnimationRotateSpeedHandleObjectView");
-			if (t == null)
-			{
-				return;
-			}
-			if (_harmony == null)
-			{
-				_harmony = new HarmonyLib.Harmony("com.xingmang.roomitemtransformui");
-			}
-			MethodInfo init = null;
-			foreach (MethodInfo m in t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
-			{
-				if (m.Name == "InitView" && m.GetParameters().Length == 1)
-				{
-					init = m;
-					break;
-				}
-			}
-			if (init != null)
-			{
-				MethodInfo post = typeof(ItemTransformUIMod).GetMethod(
-					nameof(RotateSpeedInitPostfix), BindingFlags.Static | BindingFlags.NonPublic);
-				_harmony.Patch(init, postfix: new HarmonyMethod(post));
-			}
-			_rotateSpeedPatched = true;
-			if (!_rotateLogOnce)
-			{
-				_rotateLogOnce = true;
-				MelonLogger.Msg("[ItemTransformUI] rotator patch init=" + (init != null) + " type=" + t.Name);
-			}
-
-			try
-			{
-				var arr = Resources.FindObjectsOfTypeAll(Il2CppType.From(t));
-				if (arr != null)
-				{
-					for (int i = 0; i < arr.Length; i++)
-					{
-						object v = arr[i];
-						if (v != null) ApplyRotateSpeedMax(v);
-					}
-				}
-			}
-			catch { }
-			LogMsg("[ItemTransformUI] rotator speed patch=" + (init != null));
-		}
-		catch (Exception e)
-		{
-			MelonLogger.Warning("[ItemTransformUI] rotator speed patch failed: " + e.Message);
-		}
-	}
-
-	private static void RotateSpeedInitPostfix(object __instance)
-	{
-		try
-		{
-			if (_self != null && __instance != null) _self.ApplyRotateSpeedMax(__instance);
-		}
-		catch { }
-	}
-
-	private void ApplyRotateSpeedMax(object view)
-	{
-		try
-		{
-			float max = _prefRotateSpeedMax != null ? _prefRotateSpeedMax.Value : 2f;
-			max = Mathf.Clamp(max, 0.2f, 50f);
-			Type t = view.GetType();
-			FieldInfo fmax = t.GetField("_maxRotationSpeed", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-			FieldInfo fmin = t.GetField("_minRotationSpeed", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-			if (fmax != null) fmax.SetValue(view, max);
-			if (fmin != null) fmin.SetValue(view, 0f);
-			SetupRotateInput(view);
-		}
-		catch { }
-	}
-
-	private void SetupRotateInput(object view)
-	{
-		if (view == null) return;
-		_rotateSpeedView = view;
-		if (_rotateSpeedInput != null) return;
-		if (_font == null) _font = MakeFont();
-		if (_font == null) return;
-		Component c = view as Component;
-		if (c == null) return;
-		_rotateSpeedView = view;
-		Transform parent = c.transform;
-		Text nativeText = null;
-		_rotateSpeedSlider = null;
-		try
-		{
-			FieldInfo fs = view.GetType().GetField("_slider", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-			if (fs != null) _rotateSpeedSlider = fs.GetValue(view) as Slider;
-		}
-		catch { }
-		try
-		{
-			Transform speed = c.transform.Find("Layout/SpeedSlider");
-			if (speed == null) speed = FindChildDeep(c.transform, "SpeedSlider");
-			if (speed != null) parent = speed;
-			if (_rotateSpeedSlider != null) parent = _rotateSpeedSlider.transform;
-			Transform st = speed != null ? speed.Find("SliderObject/SliderText") : null;
-			if (st == null) st = FindChildDeep(parent, "SliderText");
-			if (st != null) nativeText = st.GetComponent<Text>();
-		}
-		catch { }
-
-		_rotateSpeedInput = MakeInput(parent, delegate { ApplyRotateSpeedInput(); });
-		RectTransform rt = (RectTransform)_rotateSpeedInput.transform;
-		rt.anchorMin = new Vector2(0.5f, 0.5f);
-		rt.anchorMax = new Vector2(0.5f, 0.5f);
-		rt.pivot = new Vector2(0.5f, 0.5f);
-		rt.anchoredPosition = new Vector2(0f, 28f);
-		rt.sizeDelta = new Vector2(80f, 24f);
-		try
-		{
-			LayoutElement le = _rotateSpeedInput.gameObject.AddComponent<LayoutElement>();
-			le.ignoreLayout = true;
-		}
-		catch { }
-		if (nativeText != null)
-		{
-			Text t = _rotateSpeedInput.textComponent;
-			if (t != null)
-			{
-				t.font = nativeText.font;
-				t.fontSize = nativeText.fontSize;
-				t.color = nativeText.color;
-				t.alignment = TextAnchor.MiddleCenter;
-			}
-			nativeText.enabled = false;
-		}
-		Image bg = _rotateSpeedInput.GetComponent<Image>();
-		if (bg != null)
-		{
-			bg.color = new Color(0f, 0f, 0f, 0f);
-			bg.raycastTarget = true;
-		}
-		_rotateSpeedInput.characterLimit = 8;
-		MelonLogger.Msg("[ItemTransformUI] rotator input added nativeText=" + (nativeText != null)
-			+ " parent=" + parent.name + " slider=" + (_rotateSpeedSlider != null)
-			+ " value=" + (_rotateSpeedSlider != null ? _rotateSpeedSlider.value.ToString("0.###") : "-"));
-		RefreshRotateSpeedText();
-	}
-
-	private static Transform FindChildDeep(Transform t, string name)
-	{
-		if (t == null) return null;
-		if (t.name == name) return t;
-		for (int i = 0; i < t.childCount; i++)
-		{
-			Transform r = FindChildDeep(t.GetChild(i), name);
-			if (r != null) return r;
-		}
-		return null;
-	}
-
-	private void UpdateRotateInput()
-	{
-		if (_rotateSpeedView == null) return;
-		if (_rotateSpeedInput == null)
-		{
-			SetupRotateInput(_rotateSpeedView);
-			return;
-		}
-		if (!_rotateSpeedInput.isFocused) RefreshRotateSpeedText();
-	}
-
-	private bool ReadRotateSpeed(out float v)
-	{
-		v = 0f;
-		if (_target != null)
-		{
-			try
-			{
-				MethodInfo g = _target.GetType().GetMethod("GetRotationSpeed", Type.EmptyTypes);
-				if (g != null) { v = Convert.ToSingle(g.Invoke(_target, null)); return true; }
-			}
-			catch { }
-		}
-		if (_targetData != null)
-		{
-			try
-			{
-				PropertyInfo p = _targetData.GetType().GetProperty("RotationSpeed");
-				if (p != null)
-				{
-					object o = p.GetValue(_targetData);
-					if (o != null) { v = Convert.ToSingle(o); return true; }
-				}
-			}
-			catch { }
-		}
-		if (_rotateSpeedSlider != null)
-		{
-			try
-			{
-				float max = 0.2f;
-				try
-				{
-					FieldInfo fm = _rotateSpeedView != null
-						? _rotateSpeedView.GetType().GetField("_maxRotationSpeed", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
-						: null;
-					if (fm != null) max = Convert.ToSingle(fm.GetValue(_rotateSpeedView));
-				}
-				catch { }
-				v = _rotateSpeedSlider.value * max;
-				return true;
-			}
-			catch { }
-		}
-		if (_rotateSpeedView != null)
-		{
-			try
-			{
-				Type t = _rotateSpeedView.GetType();
-				FieldInfo fs = t.GetField("_slider", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-				FieldInfo fm = t.GetField("_maxRotationSpeed", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-				Slider s = fs != null ? fs.GetValue(_rotateSpeedView) as Slider : null;
-				float max = fm != null ? Convert.ToSingle(fm.GetValue(_rotateSpeedView)) : 0.2f;
-				if (s != null) { v = s.value * max; return true; }
-			}
-			catch { }
-		}
-		return false;
-	}
-
-	private void RefreshRotateSpeedText()
-	{
-		if (_rotateSpeedInput == null || _rotateSpeedInput.isFocused) return;
-		float v;
-		if (ReadRotateSpeed(out v)) _rotateSpeedInput.text = v.ToString("0.###", CultureInfo.InvariantCulture);
-	}
-
-	private void ApplyRotateSpeedInput()
-	{
-		if (_rotateSpeedInput == null) return;
-		float v;
-		if (!float.TryParse(_rotateSpeedInput.text, NumberStyles.Float, CultureInfo.InvariantCulture, out v))
-		{
-			RefreshRotateSpeedText();
-			return;
-		}
-		WriteRotateSpeed(v);
-	}
-
-	private void WriteRotateSpeed(float v)
-	{
-		float max = _prefRotateSpeedMax != null ? _prefRotateSpeedMax.Value : 2f;
-		v = Mathf.Clamp(v, -Mathf.Clamp(max, 0.2f, 50f), Mathf.Clamp(max, 0.2f, 50f));
-		SetRotateSlider(v);
-		if (_target == null) return;
-		try
-		{
-			if (_targetData != null)
-			{
-				PropertyInfo p = _targetData.GetType().GetProperty("RotationSpeed");
-				if (p != null) SetNullableFloat(p, v);
-			}
-			MethodInfo set = _target.GetType().GetMethod("SetRotationSpeed", new[] { typeof(float) });
-			if (set != null) set.Invoke(_target, new object[] { v });
-			if (_rotateSpeedView != null)
-			{
-				MethodInfo sync = _rotateSpeedView.GetType().GetMethod("SetSliderValueFromRotationSpeed",
-					BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-				if (sync != null) sync.Invoke(_rotateSpeedView, new object[] { v });
-			}
-			RefreshRotateSpeedText();
-			LogMsg("[ItemTransformUI] rotator speed -> " + v.ToString("0.###"));
-		}
-		catch (Exception e)
-		{
-			MelonLogger.Warning("[ItemTransformUI] rotator speed write failed: " + e.Message);
-		}
-	}
-
-	private void SetRotateSlider(float v)
-	{
-		try
-		{
-			if (_rotateSpeedSlider == null) return;
-			float max = _prefRotateSpeedMax != null ? _prefRotateSpeedMax.Value : 2f;
-			if (max <= 0f) max = 0.2f;
-			_rotateSpeedSlider.value = Mathf.Clamp01(Mathf.Abs(v) / max);
-		}
-		catch { }
-	}
-
 	private void ApplyLocalScale(float v)
 	{
 		try
@@ -4703,37 +4500,6 @@ public class ItemTransformUIMod : MelonMod
 		}
 		LogMsg("[ItemTransformUI] SetScale param=" + pt.FullName + " arg=" + value.ToString("0.###"));
 		m.Invoke(_target, new object[1] { arg });
-	}
-
-	private void SetNullableFloat(PropertyInfo p, float value)
-	{
-		if (p == null)
-		{
-			return;
-		}
-		try
-		{
-			object boxed = Activator.CreateInstance(p.PropertyType, value);
-			p.SetValue(_targetData, boxed);
-			return;
-		}
-		catch
-		{
-		}
-		try
-		{
-			p.SetValue(_targetData, value);
-		}
-		catch
-		{
-			try
-			{
-				p.SetValue(_targetData, value);
-			}
-			catch
-			{
-			}
-		}
 	}
 
 	private bool TryWriteScaleData(float value)
@@ -6275,6 +6041,7 @@ public class ItemTransformUIMod : MelonMod
 			}
 			_suppressSlider = false;
 			UpdateFill(s, 0.5f);
+			DbgState("slider-release axis=" + _dragAxis + " zone=" + (_dragWasZone ? 1 : 0));
 		}
 	}
 
@@ -6831,11 +6598,14 @@ public class ItemTransformUIMod : MelonMod
 		CommitFocusedEdit();
 		if (!(_target == null))
 		{
+			Dbg("reset init=" + Fmt3(_initialPos) + " rot=" + _initialRot.ToString("0.###", CultureInfo.InvariantCulture) + " scale=" + _initialScale.ToString("0.###", CultureInfo.InvariantCulture));
+			DbgState("before-reset");
 			WriteBack(_initialPos, _initialRot);
 			if (_scaleAvailable)
 			{
 				CommitScale(_initialScale, preview: false);
 			}
+			DbgState("after-reset");
 		}
 	}
 
@@ -7525,12 +7295,18 @@ public class ItemTransformUIMod : MelonMod
 			}
 			_copiedPos = pos;
 			_hasCopiedPos = true;
+			// d3: 复制/粘贴走世界坐标。不同父级（例如摆在别的家具上 vs 地上）localPosition 坐标系不同，
+			// 直接搬 local 会偏/乱；复制时记下世界坐标，粘贴时用目标父级 InverseTransformPoint 换回 local。
+			_copiedWorldPos = _target.transform.position;
+			_hasCopiedWorld = true;
 			if (ReadScale(out var sv))
 			{
 				_copiedScale = sv;
 				_hasCopiedScale = true;
 			}
 			Diag("copied pos " + Fmt(pos));
+			Dbg("copy local=" + Fmt3(pos) + " world=" + Fmt3(_copiedWorldPos) + " parent=" + ((_target.transform.parent != null) ? _target.transform.parent.name : "-") + " src=" + _lastReadSrc + " hasScale=" + (_hasCopiedScale ? 1 : 0));
+			DbgState("after-copy");
 		}
 	}
 
@@ -7543,12 +7319,27 @@ public class ItemTransformUIMod : MelonMod
 			{
 				rot = _target.transform.localEulerAngles.y;
 			}
-			WriteBack(_copiedPos, rot);
+			Vector3 localPos = _copiedPos;
+			if (_hasCopiedWorld)
+			{
+				try
+				{
+					Transform par = _target.transform.parent;
+					localPos = ((par != null) ? par.InverseTransformPoint(_copiedWorldPos) : _copiedWorldPos);
+				}
+				catch
+				{
+					localPos = _copiedPos;
+				}
+			}
+			Dbg("paste copiedLocal=" + Fmt3(_copiedPos) + " copiedWorld=" + Fmt3(_copiedWorldPos) + " targetParent=" + ((_target.transform.parent != null) ? _target.transform.parent.name : "-") + " -> local=" + Fmt3(localPos) + " rot=" + rot.ToString("0.###", CultureInfo.InvariantCulture) + " hasScale=" + (_hasCopiedScale ? 1 : 0));
+			WriteBack(localPos, rot);
 			if (_hasCopiedScale && _scaleAvailable)
 			{
 				CommitScale(_copiedScale, preview: false);
 			}
-			Diag("pasted pos " + Fmt(_copiedPos));
+			Diag("pasted pos " + Fmt(localPos));
+			DbgState("after-paste");
 		}
 	}
 
